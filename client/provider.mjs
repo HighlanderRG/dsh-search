@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { request } from 'node:http'
+import { request as secureRequest } from 'node:https'
+import { localProfile, optionsFor } from './https.mjs'
 import { join } from 'node:path'
 import { isIP } from 'node:net'
 
@@ -18,11 +20,13 @@ function failure(code = 'WEB_SEARCH_UNAVAILABLE') {
   return Object.assign(new Error('DSH Search unavailable'), { code })
 }
 
-function post(body, token, signal, port) {
+function post(body, token, signal, port, profile) {
   return new Promise((resolve, reject) => {
-    const req = request({
-      hostname: '127.0.0.1', port, agent: false, method: 'POST', path: '/v1/search',
-      headers: { Host: '127.0.0.1:18763', 'Content-Type': 'application/json',
+    const send = profile ? secureRequest : request
+    const options = profile ? optionsFor(profile) : {hostname:'127.0.0.1',port,agent:false}
+    const req = send({
+      ...options, method: 'POST', path: '/v1/search',
+      headers: { Host: profile ? profile.hostname+':18764' : '127.0.0.1:18763', 'Content-Type': 'application/json',
         Authorization: 'Bearer ' + token, 'Content-Length': Buffer.byteLength(body) },
       signal
     }, res => {
@@ -67,7 +71,7 @@ function checkedSource(source) {
 }
 
 // The id and schema are constant across models, roles, reconnects and cache hits.
-export function makeProvider({ readToken = localToken, port = 18763 } = {}) {
+export function makeProvider({ readToken = localToken, port = 18763, httpsOnly = false } = {}) {
   return {
     id: providerId,
     title: 'DSH Search',
@@ -80,7 +84,9 @@ export function makeProvider({ readToken = localToken, port = 18763 } = {}) {
         const limit = Number.isSafeInteger(maxResults) && maxResults > 0 ? Math.min(6, maxResults) : 4
         const body = JSON.stringify({ query, maxResults: limit })
         const deadline = AbortSignal.timeout(14000)
-        const result = await post(body, readToken(), signal ? AbortSignal.any([signal, deadline]) : deadline, port)
+        const profile = readToken===localToken ? localProfile() : null
+        if (httpsOnly && !profile) throw failure()
+        const result = await post(body, profile?.token ?? readToken(), signal ? AbortSignal.any([signal, deadline]) : deadline, port, profile)
         if (!Array.isArray(result?.sources) || typeof result.truncated !== 'boolean') throw failure()
         return { sources: result.sources.slice(0, limit).map(checkedSource),
           truncated: result.truncated || result.sources.length > limit }

@@ -11,6 +11,7 @@ WorkingDirectory=/opt/dsh-search/current
 User=dsh-search
 Group=dsh-search
 DynamicUser=yes
+LoadCredential=https.json:/etc/dsh-search/https.json
 LoadCredential=token:/etc/dsh-search/token
 LoadCredential=config.json:/etc/dsh-search/config.json
 Restart=on-failure

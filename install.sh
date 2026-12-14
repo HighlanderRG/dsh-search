@@ -3,15 +3,19 @@
 set -euo pipefail
 
 dsh_install() {
+    if (( $# == 0 )); then set -- install; fi
     local action=${1:-install}
-    local url='https://github.com/HighlanderRG/dsh-search/releases/download/v0.2.0/dsh-search-0.2.0-ubuntu24.04-amd64.pyz'
-    local digest='79e41b4f669824c9d771b7e4283dd3d90a7a6e53aedb965612e169a6b28cb052'
+    local url='https://github.com/HighlanderRG/dsh-search/releases/download/v0.3.0/dsh-search-0.3.0-ubuntu24.04-amd64.pyz'
+    local digest='30de7d394fb32da49bb5e0c76fcb587ba53b1f8195e684ae2100c752e95f2acd'
     local -a elevate=()
     case "$action" in
-        check|install|status|update|rollback|uninstall) ;;
-        *) echo "Use check, install, status, update, rollback or uninstall." >&2; return 2 ;;
+        pair) if (( $# > 2 )); then echo "Use pair [NAME]" >&2; return 2; fi ;;
+        add|rotate|revoke) if (( $# != 2 )); then echo "Expected a device label" >&2; return 2; fi ;;
+        https) if (( $# != 2 )); then echo 'Use https HOST' >&2; return 2; fi ;;
+        check|install|status|update|rollback|uninstall|local|devices|renew)
+            if (( $# > 1 )); then echo 'Unexpected arguments.' >&2; return 2; fi ;;
+        *) echo "Use https HOST, pair, add, devices, revoke, local, renew, rotate, check, install, status, update, rollback or uninstall." >&2; return 2 ;;
     esac
-    if (( $# > 1 )); then echo 'Unexpected arguments.' >&2; return 2; fi
     if [[ ! -x /usr/bin/python3.12 || ! -d /run/systemd/system || $(uname -m) != x86_64 ]] ||
        ! grep -qx 'ID=ubuntu' /etc/os-release ||
        ! grep -Eq '^VERSION_ID="?24\.04"?$' /etc/os-release; then
@@ -35,9 +39,9 @@ with tempfile.TemporaryDirectory(prefix="dsh-search-", dir="/tmp") as temp:
     with path.open("rb") as src:
         if hashlib.file_digest(src, "sha256").hexdigest() != sys.argv[1]:
             sys.exit("dsh-search: SHA-256 mismatch or incomplete download")
-    print("DSH Search 0.2.0 SHA-256 OK", flush=True)
-    sys.exit(subprocess.call([sys.executable, "-I", str(path), sys.argv[2]]))
-' "$digest" "$action"
+    print("DSH Search 0.3.0 SHA-256 OK", flush=True)
+    sys.exit(subprocess.call([sys.executable, "-I", str(path), *sys.argv[2:]]))
+' "$digest" "$@"
 }
 
 dsh_install "$@"

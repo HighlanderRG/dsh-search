@@ -16,6 +16,7 @@ image=LAB/"ubuntu.img"
 assert hashlib.file_digest(image.open("rb"),"sha256").hexdigest()=="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 install=Path(sys.argv[1]).read_bytes()
 online="--online" in sys.argv
+upgrade="--upgrade" in sys.argv
 reboot_only="--reboot" in sys.argv
 
 
@@ -78,14 +79,22 @@ printf '#!/bin/sh\n/usr/bin/systemctl start --no-block dsh-test\n' >/var/lib/clo
 chmod +x /var/lib/cloud/scripts/per-boot/qa
 systemctl start --no-block dsh-test
 """)
-guest=Path("tests/online-guest.sh" if online else "tests/guest.sh").read_bytes().replace(b"\r\n",b"\n")
+guest=Path("tests/upgrade-guest.sh" if upgrade else "tests/online-guest.sh" if online else "tests/guest.sh").read_bytes().replace(b"\r\n",b"\n")
 if "--published" in sys.argv:
     assert online
-    guest=guest.replace(b"python3 -I app.pyz install", b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.2.0/install.sh | bash")
+    if upgrade:
+        guest=guest.replace(b"python3 -I app.pyz https lab.example.org",b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.3.0/install.sh | bash -s -- https lab.example.org")
+    else:
+        guest=guest.replace(b"python3 -I app.pyz install", b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.3.0/install.sh | bash")
 add("GUEST.SH","guest.sh",guest)
 add("APP.PYZ","app.pyz",install)
-add("NEXT.PYZ","next.pyz",b"" if online or reboot_only else variant(False))
-add("BAD.PYZ","bad.pyz",b"" if online or reboot_only else variant(True))
+if upgrade:
+    old=Path("dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz").read_bytes()
+    assert hashlib.sha256(old).hexdigest()=="79e41b4f669824c9d771b7e4283dd3d90a7a6e53aedb965612e169a6b28cb052"
+    add("NEXT.PYZ","next.pyz",old)
+else:
+    add("NEXT.PYZ","next.pyz",b"" if online or reboot_only else variant(False))
+add("BAD.PYZ","bad.pyz",b"" if upgrade or online or reboot_only else variant(True))
 run_id = str(int(sys.argv[2])) if len(sys.argv)>2 and sys.argv[2].isdecimal() else ("-net" if online else "")
 seed,log=f"seed{run_id}.iso",f"guest{run_id}.log"
 iso.write(str(LAB/seed))

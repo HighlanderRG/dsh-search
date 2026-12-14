@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "dsh-search"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "httpdate",
@@ -152,6 +152,7 @@ dependencies = [
  "serde_json",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "url",
 ]
 

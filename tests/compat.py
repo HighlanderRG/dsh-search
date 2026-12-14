@@ -24,7 +24,7 @@ def check():
             data=r.read(128*1024)
         assert hashlib.sha256(data).hexdigest()==sha, path
         contents[path]=data.decode()
-        assert "18763" not in contents[path] and "dsh-search" not in contents[path]
+        assert all(word not in contents[path] for word in ("18763","18764","dsh-search"))
     for port in (80,443,504,508,540,580,50080,50443,51080,51443,52080,52443):
         assert str(port) in contents["README.md"]
     assert "rm -rf /root/antizapret" in contents["setup.sh"]

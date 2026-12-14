@@ -6,7 +6,7 @@ param(
     [string]$Target,
     [ValidateRange(1,65535)][int]$Port = 22,
     [ValidateSet('install','check','update','rollback','status','uninstall')][string]$Action='install',
-    [string]$Bundle = (Join-Path $PSScriptRoot '..\dist\dsh-search-0.2.0-ubuntu24.04-amd64.pyz')
+    [string]$Bundle = (Join-Path $PSScriptRoot '..\dist\dsh-search-0.3.0-ubuntu24.04-amd64.pyz')
 )
 $ErrorActionPreference = 'Stop'
 $Bundle = (Resolve-Path -LiteralPath $Bundle).Path

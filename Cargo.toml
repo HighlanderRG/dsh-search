@@ -1,11 +1,12 @@
 [package]
 name = "dsh-search"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
 
 [dependencies]
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 axum = { version = "=0.8.9", default-features = false, features = ["json", "http1", "tokio"] }
 hyper = { version = "=1.11.1", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }

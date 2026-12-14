@@ -20,6 +20,13 @@ use tokio::{
     sync::{Mutex, Semaphore},
     time::timeout,
 };
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
 use upstream::Failure;
 use url::{Host, Url};
 
@@ -43,11 +50,21 @@ struct Config {
     max_results: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Https {
+    hostname: String,
+    clients: std::collections::BTreeMap<String, String>,
+    cert: String,
+    key: String,
+}
+
 struct Service {
-    secret: Vec<u8>,
+    host: String,
+    secrets: Vec<Vec<u8>>,
     mode: Mode,
     max_results: usize,
-    web: Mutex<web::Web>,
+    web: Arc<Mutex<web::Web>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -245,8 +262,12 @@ fn auth(headers: &HeaderMap, state: &Service) -> bool {
         return false;
     };
     !headers.contains_key(header::ORIGIN)
-        && headers.get(header::HOST).is_some_and(|h| h == ADDRESS)
-        && bool::from(token.as_bytes().ct_eq(&state.secret))
+        && headers
+            .get(header::HOST)
+            .is_some_and(|h| h == state.host.as_str())
+        && bool::from(state.secrets.iter().fold(subtle::Choice::from(0), |ok, s| {
+            ok | token.as_bytes().ct_eq(s)
+        }))
 }
 
 async fn health(State(state): State<Arc<Service>>, h: HeaderMap) -> Response {
@@ -289,37 +310,89 @@ async fn run() -> Result<(), ()> {
     if !(1..=MAX_RESULTS).contains(&cfg.max_results) {
         return Err(());
     }
-    let web = web::Web::new(cfg.web_engines)?;
-    let state = Arc::new(Service {
-        secret: format!("Bearer {token}").into_bytes(),
-        mode: cfg.mode,
-        max_results: cfg.max_results,
-        web: Mutex::new(web),
-    });
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/search", post(search))
-        .layer(DefaultBodyLimit::max(2048))
-        .with_state(state);
-    let socket = TcpListener::bind(ADDRESS).await.map_err(|_| ())?;
+    let web = Arc::new(Mutex::new(web::Web::new(cfg.web_engines)?));
+    let app = |host: String, tokens: Vec<&str>| {
+        let state = Arc::new(Service {
+            host,
+            secrets: tokens
+                .into_iter()
+                .map(|secret| format!("Bearer {secret}").into_bytes())
+                .collect(),
+            mode: cfg.mode,
+            max_results: cfg.max_results,
+            web: web.clone(),
+        });
+        Router::new()
+            .route("/health", get(health))
+            .route("/v1/search", post(search))
+            .layer(DefaultBodyLimit::max(2048))
+            .with_state(state)
+    };
+    let local = listen(ADDRESS, app(ADDRESS.to_owned(), vec![token]), None);
+    let secure: Option<Https> =
+        serde_json::from_slice(&std::fs::read(path.join("https.json")).map_err(|_| ())?)
+            .map_err(|_| ())?;
+    if let Some(tls) = secure {
+        if !(1..=32).contains(&tls.clients.len())
+            || tls
+                .clients
+                .values()
+                .any(|v| v.len() != 64 || !v.bytes().all(|c| c.is_ascii_hexdigit()) || v == token)
+        {
+            return Err(());
+        }
+        let cert = CertificateDer::from_pem_slice(tls.cert.as_bytes()).map_err(|_| ())?;
+        let key = PrivateKeyDer::from_pem_slice(tls.key.as_bytes()).map_err(|_| ())?;
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .map_err(|_| ())?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let remote = listen(
+            "0.0.0.0:18764",
+            app(
+                format!("{}:18764", tls.hostname),
+                tls.clients.values().map(String::as_str).collect(),
+            ),
+            Some(acceptor),
+        );
+        tokio::select! { result=local=>result, result=remote=>result }
+    } else {
+        local.await
+    }
+}
+
+async fn listen(address: &str, app: Router, acceptor: Option<TlsAcceptor>) -> Result<(), ()> {
+    let socket = TcpListener::bind(address).await.map_err(|_| ())?;
+    // Independent capacity keeps local health checks available when remote slots are busy.
     let slots = Arc::new(Semaphore::new(8));
     loop {
         let permit = slots.clone().acquire_owned().await.map_err(|_| ())?;
         let (stream, addr) = socket.accept().await.map_err(|_| ())?;
-        if !addr.ip().is_loopback() {
+        if acceptor.is_none() && !addr.ip().is_loopback() {
             continue;
         }
         let svc = TowerToHyperService::new(app.clone());
+        let tls = acceptor.clone();
         tokio::spawn(async move {
             let _slot = permit;
-            let _ = timeout(
-                Duration::from_secs(15),
-                http1::Builder::new()
-                    .keep_alive(false)
-                    .max_buf_size(16384)
-                    .serve_connection(TokioIo::new(stream), svc),
-            )
-            .await;
+            let mut http = http1::Builder::new();
+            http.keep_alive(false).max_buf_size(16384);
+            if let Some(tls) = tls {
+                if let Ok(Ok(stream)) = timeout(Duration::from_secs(4), tls.accept(stream)).await {
+                    let _ = timeout(
+                        Duration::from_secs(15),
+                        http.serve_connection(TokioIo::new(stream), svc),
+                    )
+                    .await;
+                }
+            } else {
+                let _ = timeout(
+                    Duration::from_secs(15),
+                    http.serve_connection(TokioIo::new(stream), svc),
+                )
+                .await;
+            }
         });
     }
 }

@@ -1,5 +1,7 @@
 """Offline pyz manager for the isolated dsh-search service. No shell or package manager."""
 import argparse
+import base64
+import ssl
 import fcntl
 import grp
 import hashlib
@@ -30,6 +32,8 @@ ETC = Path("/etc/dsh-search")
 UNIT = Path("/etc/systemd/system/dsh-search.service")
 NAME = UNIT.name
 PORT = 18763
+EXTERNAL = 18764
+HTTPS = ETC/"https.json"
 OWNER = "dsh-search-v1"
 SC = "/usr/bin/systemctl"
 
@@ -150,10 +154,14 @@ def installed():
     require(UNIT.read_bytes()==(dest/NAME).read_bytes() and prop("FragmentPath")==str(UNIT),
             "service unit was modified outside installer")
     require(re.fullmatch(r"[0-9a-f]{64}",(ETC/"token").read_text().strip()), "invalid access token")
+    if data.get("manages_https"):
+        secure(HTTPS,private=True)
+    else:
+        require(not os.path.lexists(HTTPS),"unmanaged https.json")
     return data
 
 
-def our_listener(key):
+def our_listener(key,port=PORT):
     pid=prop("MainPID")
     if not pid.isdecimal() or pid=="0":
         return False
@@ -162,7 +170,8 @@ def our_listener(key):
         if (proc/"exe").readlink()!=release_path(key)/"dsh-search":
             return False
         ids={p.readlink().as_posix() for p in (proc/"fd").iterdir() if p.is_symlink()}
-        return any(x[1]==f"0100007F:{PORT:04X}" and x[3]=="0A" and "socket:["+x[9]+"]" in ids
+        addr="0100007F" if port==PORT else "00000000"
+        return any(x[1]==f"{addr}:{port:04X}" and x[3]=="0A" and "socket:["+x[9]+"]" in ids
                    for x in (line.split() for line in Path("/proc/net/tcp").read_text().splitlines()[1:]))
     except OSError:
         return False
@@ -179,6 +188,74 @@ def port_check(data):
             raise Problem(f"127.0.0.1:{PORT} is occupied") from None
 
 
+def tls_material(hostname):
+    require(len(hostname)<=180 and re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", hostname),
+            "expected a DNS name without scheme, path or port")
+    require(Path("/usr/bin/openssl").is_file(), "HTTPS requires /usr/bin/openssl")
+    with tempfile.TemporaryDirectory(prefix="dsh-key-",dir="/tmp") as name:
+        private, cert=Path(name)/"key.pem",Path(name)/"cert.pem"
+        subprocess.run(["/usr/bin/openssl","req","-x509","-noenc","-newkey","ec",
+                        "-pkeyopt","ec_paramgen_curve:prime256v1","-sha256","-days","730",
+                        "-subj","/CN=DSH Search","-addext","subjectAltName=DNS:"+hostname,
+                        "-addext","basicConstraints=critical,CA:FALSE",
+                        "-addext","extendedKeyUsage=serverAuth",
+                        "-keyout",str(private),"-out",str(cert)],
+                       stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                       check=True,timeout=15,env={"PATH":"/usr/bin:/bin"})
+        return json.dumps({"hostname":hostname,"key":private.read_text("ascii"),
+                           "cert":cert.read_text("ascii"),"clients":{"pc1":secrets.token_hex(32)}}).encode()
+
+
+def tls_ready(key):
+    if not HTTPS.exists() or b"LoadCredential=https.json:" not in (release_path(key)/NAME).read_bytes():
+        return True
+    info=json.loads(HTTPS.read_bytes())
+    if not info:
+        return True
+    if not our_listener(key,EXTERNAL):
+        return False
+    host=info["hostname"]
+    ctx=ssl.create_default_context(cadata=info["cert"])
+    with socket.create_connection(("127.0.0.1",EXTERNAL),timeout=2) as raw:
+        with ctx.wrap_socket(raw,server_hostname=host) as stream:
+            require(stream.getpeercert(binary_form=True)==ssl.PEM_cert_to_DER_cert(info["cert"]),
+                    "unexpected HTTPS certificate")
+            conn=http.client.HTTPConnection(host,EXTERNAL,timeout=2)
+            conn.sock=stream
+            conn.request("GET","/health",headers={"Authorization":"Bearer "+next(iter(info["clients"].values()))})
+            res=conn.getresponse()
+            return res.status==200 and json.loads(res.read(2048)).get("version")==key.split("-")[0]
+
+
+def show_pair(data,label=None):
+    require(data and data.get("manages_https") and b"LoadCredential=https.json:" in UNIT.read_bytes(),
+            "run https HOST first")
+    info=json.loads(HTTPS.read_bytes())
+    require(info and healthy(data["current"],5),"HTTPS is not enabled or unhealthy")
+    print("HTTPS ready on https://"+info["hostname"]+":18764 (verified on server only).")
+    print("External reachability depends on your network. No firewall rules were changed.")
+    if not sys.stdout.isatty():
+        print("Pairing code hidden outside terminal. Use pair from a private terminal.")
+        return
+    cert=base64.b64encode(ssl.PEM_cert_to_DER_cert(info["cert"])).decode("ascii")
+    label=label or next(iter(info["clients"]))
+    require(label in info["clients"], "unknown device")
+    print("Private Windows pairing code for "+label+". Do not send it to chat or logs.")
+    print("DSH1:"+info["hostname"]+":"+cert+":"+info["clients"][label])
+
+
+def check_external_port(data):
+    if data and our_listener(data["current"],EXTERNAL):
+        return
+    with socket.socket() as test:
+        try:
+            test.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            test.bind(("0.0.0.0",EXTERNAL))
+            test.listen(1)
+        except OSError:
+            raise Problem("TCP 18764 is occupied") from None
+
+
 def healthy(key,wait=1):
     deadline=time.monotonic()+wait
     while time.monotonic()<deadline:
@@ -188,7 +265,7 @@ def healthy(key,wait=1):
                 conn.request("GET","/health",headers={"Authorization":"Bearer "+(ETC/"token").read_text().strip()})
                 res=conn.getresponse()
                 reply=json.loads(res.read(2048))
-                if res.status==200 and reply.get("service")=="dsh-search" and reply.get("version")==key.split("-")[0]:
+                if res.status==200 and reply.get("service")=="dsh-search" and reply.get("version")==key.split("-")[0] and tls_ready(key):
                     return True
             except (OSError,ValueError,http.client.HTTPException):
                 pass
@@ -255,7 +332,10 @@ def stop_remove_unit():
 
 def uninstall(data):
     require(data,"not installed")
-    require(set(p.name for p in ETC.iterdir())=={"config.json","token"} and
+    contents={"config.json","token"}
+    if data.get("manages_https"):
+        contents.add("https.json")
+    require(set(p.name for p in ETC.iterdir())==contents and
             set(p.name for p in BASE.iterdir())=={"current","installed.json","releases"} and
             set(p.name for p in REL.iterdir())==set(data["owned"]), "unmanaged files; nothing removed")
     for key,h in data["owned"].items():
@@ -267,13 +347,45 @@ def uninstall(data):
         shutil.rmtree(release_path(key))
     REL.rmdir()
     BASE.rmdir()
-    for p in (ETC/"token",ETC/"config.json"):
-        p.unlink()
+    for p in contents:
+        (ETC/p).unlink()
     ETC.rmdir()
     print("Removed dsh-search and its configuration")
 
 
-def install(action,data):
+def install(action,data,hostname=None):
+    original=HTTPS.read_bytes() if data and data.get("manages_https") else None
+    target=original or b"null"
+    current=json.loads(target)
+    if action=="https":
+        hostname=hostname.lower()
+        require(not current or current["hostname"]==hostname, "use local before switching hostnames")
+        check_external_port(data)
+        if not current:
+            target=tls_material(hostname)
+    if action in ("add","rotate","revoke","renew"):
+        require(current,"enable https first")
+        devices=current["clients"]
+        if action=="renew":
+            current=json.loads(tls_material(current["hostname"]))
+            current["clients"]=devices
+        elif action=="revoke":
+            require(hostname in devices,"unknown device")
+            require(len(devices)>1,"last device: use local to disable HTTPS")
+            del devices[hostname]
+        elif action=="add":
+            require(hostname in devices or len(devices)<32,"device count limit")
+            devices.setdefault(hostname,secrets.token_hex(32))
+        else:
+            require(hostname in devices,"unknown device")
+            devices[hostname]=secrets.token_hex(32)
+        target=json.dumps(current).encode()
+    if action=="local":
+        require(data and original,"HTTPS configuration not managed")
+        target=b"null"
+    if action in ("local","rotate","add","revoke","renew"):
+        require(b"LoadCredential=https.json:" in UNIT.read_bytes(),"current release does not support HTTPS")
+    changed=original!=target
     if action=="rollback":
         require(data and data["previous"],"no previous release")
         key=data["previous"]
@@ -281,17 +393,20 @@ def install(action,data):
     else:
         key,raw,defaults=bundle()
         require(action!="update" or data, "not installed")
-        if data and key==data["current"]:
+        if action in ("local","rotate","add","revoke","renew"):
+            key=data["current"]
+        if data and key==data["current"] and not changed:
             verify(key,data["owned"][key],full=True)
             if not healthy(key) or ctl("is-enabled",NAME,check=False)!="enabled":
                 activate(key)
             print("Already installed and healthy",key)
             return
-        require(not data or action=="update", "use update to change the installed release")
+        require(not data or action in ("update","https","local","rotate","add","revoke","renew"), "use update to change the installed release")
         require(shutil.disk_usage(BASE.parent).free>=48*1024*1024, "need 48 MiB of free space")
     old=data["current"] if data else None
     owned=dict(data["owned"]) if data else {}
     created = []
+    wrote_tls = False
     staged = False
     switching = False
     try:
@@ -307,11 +422,20 @@ def install(action,data):
             staged=True
         else:
             verify(key,owned[key],full=True)
+        if changed:
+            atomic(HTTPS,target)
+            wrote_tls=True
         switching=True
         activate(key)
-        new={"owner":OWNER,"current":key,"previous":old,"owned":owned}
+        previous=data["previous"] if old==key else old
+        new={"owner":OWNER,"current":key,"previous":previous,"owned":owned,"manages_https":True}
         atomic(STATE,json.dumps(new).encode())
     except (Exception,KeyboardInterrupt):
+        if wrote_tls:
+            if original is None:
+                HTTPS.unlink(missing_ok=True)
+            else:
+                atomic(HTTPS,original)
         if switching:
             if old:
                 print("Restoring previous release",old,flush=True)
@@ -330,7 +454,7 @@ def install(action,data):
         raise
     print("Healthy, autostart enabled",key)
     for expired in list(owned):
-        if expired not in (key,old):
+        if expired not in (key,previous):
             verify(expired,owned[expired],full=True)
             shutil.rmtree(release_path(expired))
             del owned[expired]
@@ -339,8 +463,16 @@ def install(action,data):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",nargs="?",default="install", choices=["check","install","update","rollback","status","uninstall"])
-    action=parser.parse_args().action
+    parser.add_argument("action",nargs="?",default="install", choices=["check","install","update","rollback","status","uninstall","https","local","rotate","pair","add","revoke","devices","renew"])
+    parser.add_argument("hostname",nargs="?")
+    args=parser.parse_args()
+    action=args.action
+    if action in ("https","add","rotate","revoke"):
+        require(args.hostname,"expected hostname or device label")
+    elif action!="pair":
+        require(not args.hostname,"unexpected argument")
+    if args.hostname and action!="https":
+        require(re.fullmatch(r"[a-zA-Z0-9_-]{1,32}",args.hostname),"expected short device label")
     check_os()
     lock=os.open(BASE.parent,os.O_DIRECTORY|os.O_RDONLY)
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -348,6 +480,12 @@ def main():
     if action=="uninstall":
         return uninstall(data)
     port_check(data)
+    if action=="devices":
+        info=json.loads(HTTPS.read_bytes()) if data and data.get("manages_https") else None
+        print("Configured devices:", ", ".join(info["clients"]) if info else "none")
+        return
+    if action=="pair":
+        return show_pair(data,args.hostname)
     if action=="check":
         bundle()
         print("Preflight passed, Ubuntu 24.04 amd64, loopback TCP",PORT)
@@ -355,7 +493,11 @@ def main():
         require(data and healthy(data["current"],5),"not healthy")
         print(data["current"],"healthy",ctl("is-enabled",NAME),"memory (bytes)",prop("MemoryCurrent"))
     else:
-        install(action,data)
+        install(action,data,args.hostname)
+        if action in ("https","rotate","add"):
+            show_pair(installed(),None if action=="https" else args.hostname)
+        elif action=="renew":
+            print("Certificate renewed. Run pair NAME for each device.")
 
 
 if __name__=="__main__":

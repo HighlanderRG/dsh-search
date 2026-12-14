@@ -41,6 +41,7 @@ def run():
             cfg.update(mode="off")
         token = secrets.token_hex(32)
         Path(td,"token").write_text(token)
+        Path(td,"https.json").write_text("null")
         Path(td,"config.json").write_text(json.dumps(cfg))
         env = dict(os.environ,CREDENTIALS_DIRECTORY=td)
         with subprocess.Popen([binary],env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as p:
