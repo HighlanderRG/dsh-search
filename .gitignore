@@ -1,0 +1,8 @@
+/target/
+/.lab/
+/dist/
+__pycache__/
+*.pyc
+*.token
+config.json
+.env*

@@ -1,0 +1,5 @@
+{
+  "mode": "auto",
+  "web_engines": ["freeserp", "github", "crates"],
+  "max_results": 6
+}

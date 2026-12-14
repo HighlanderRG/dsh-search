@@ -1,0 +1,11 @@
+# Merge these fields into the existing instances. Keep other settings intact.
+- name: '@deepseek-ai/dsh-web'
+  config:
+    searchProvider: dsh-search
+- name: '@local/dsh-search'
+- name: '@deepseek-ai/dsh-tool-web'
+  config:
+    searchMaxResults: 4
+    searchMaxQueries: 2
+    searchSummaryMaxChars: 180
+    searchTimeoutMs: 16000

@@ -1,0 +1,8 @@
+{
+  "name": "@local/dsh-search",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "exports": "./provider.mjs",
+  "engines": { "node": ">=22.19", "dsh": "0.3.0-rc.1" }
+}
