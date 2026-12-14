@@ -56,6 +56,7 @@ pwsh -NoProfile -File tools/prepare-windows.ps1 -VM
 python tests/vm.py dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz
 python tests/vm.py dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz 4 --reboot
 python tests/vm.py dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz --online
+python tests/vm.py dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz --online --published
 ```
 
 Первая проверка проходит без сетевого адаптера. Она создаёт конфликт порта, каталог и контрольные файлы VPN, выполняет установку, повтор, обновление, оба сценария отката и перезагрузку. Отдельный режим `--reboot` сокращает сценарий до установки, перезагрузки и удаления. В режиме `--online` используется изолированная сеть QEMU с пользовательским NAT без публикации портов на хосте. Отправляются только публичные тестовые фразы. Флаг `--published` вместе с `--online` запускает установку с GitHub. Для этого нужны curl и доступ к GitHub. Проверки не подключаются к пользовательскому VPS.
