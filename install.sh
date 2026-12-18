@@ -5,8 +5,8 @@ set -euo pipefail
 dsh_install() {
     if (( $# == 0 )); then set -- install; fi
     local action=${1:-install}
-    local url='https://github.com/HighlanderRG/dsh-search/releases/download/v0.3.0/dsh-search-0.3.0-ubuntu24.04-amd64.pyz'
-    local digest='30de7d394fb32da49bb5e0c76fcb587ba53b1f8195e684ae2100c752e95f2acd'
+    local url='https://github.com/HighlanderRG/dsh-search/releases/download/v0.3.1/dsh-search-0.3.1-ubuntu24.04-amd64.pyz'
+    local digest='d33009cbcf71e119ce2fa82542890a2ded08252f25714dc22c54cdb826abd685'
     local -a elevate=()
     case "$action" in
         pair) if (( $# > 2 )); then echo "Use pair [NAME]" >&2; return 2; fi ;;
@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory(prefix="dsh-search-", dir="/tmp") as temp:
     with path.open("rb") as src:
         if hashlib.file_digest(src, "sha256").hexdigest() != sys.argv[1]:
             sys.exit("dsh-search: SHA-256 mismatch or incomplete download")
-    print("DSH Search 0.3.0 SHA-256 OK", flush=True)
+    print("DSH Search 0.3.1 SHA-256 OK", flush=True)
     sys.exit(subprocess.call([sys.executable, "-I", str(path), *sys.argv[2:]]))
 ' "$digest" "$@"
 }

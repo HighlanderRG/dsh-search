@@ -1,13 +1,16 @@
 use reqwest::{Client, redirect::Policy};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::timeout;
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Failure {
     Unavailable,
-    Limited,
+    Timeout,
+    Deadline,
+    InvalidResponse,
+    Limited(u64),
     Busy,
     Invalid,
 }
@@ -30,16 +33,51 @@ fn public_v4(ip: IpAddr) -> bool {
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Error {
     Unavailable,
+    Timeout,
+    InvalidResponse,
     Backoff(u64),
+}
+
+fn transport_error(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        Error::Timeout
+    } else {
+        Error::Unavailable
+    }
+}
+
+pub fn ceil_seconds(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() != 0))
+}
+
+fn backoff(status: u16, retry: Option<&str>, now: SystemTime) -> Option<u64> {
+    let floor = match status {
+        403 => 3600,
+        429 => 60,
+        503 if retry.is_some() => 60,
+        _ => return None,
+    };
+    let seconds = retry.and_then(|v| {
+        v.parse::<u64>().ok().or_else(|| {
+            let duration = httpdate::parse_http_date(v)
+                .ok()?
+                .duration_since(now)
+                .ok()?;
+            Some(ceil_seconds(duration))
+        })
+    });
+    Some(seconds.unwrap_or_default().max(floor))
 }
 
 pub async fn download(url: Url) -> Result<serde_json::Value, Error> {
     timeout(Duration::from_secs(5), get(url))
         .await
-        .unwrap_or(Err(Error::Unavailable))
+        .unwrap_or(Err(Error::Timeout))
 }
 
 async fn get(url: Url) -> Result<serde_json::Value, Error> {
@@ -75,53 +113,50 @@ async fn get(url: Url) -> Result<serde_json::Value, Error> {
         .header("Accept", "application/json")
         .send()
         .await
-        .map_err(|_| bad)?;
+        .map_err(transport_error)?;
     let status = response.status().as_u16();
     let retry = response
         .headers()
         .get("retry-after")
         .and_then(|v| v.to_str().ok());
-    if matches!(status, 403 | 429) || (status == 503 && retry.is_some()) {
-        let delay = retry
-            .and_then(|v| {
-                v.parse::<u64>().ok().or_else(|| {
-                    httpdate::parse_http_date(v)
-                        .ok()?
-                        .duration_since(std::time::SystemTime::now())
-                        .ok()
-                        .map(|d| d.as_secs() + 1)
-                })
-            })
-            .unwrap_or(0);
-        return Err(Error::Backoff(delay.max(if status == 403 {
-            3600
-        } else {
-            60
-        })));
+    if let Some(delay) = backoff(status, retry, SystemTime::now()) {
+        return Err(Error::Backoff(delay));
     }
-    if response.status().as_u16() != 200
-        || response.content_length().is_some_and(|n| n > limit as u64)
+    if status != 200 {
+        return Err(bad);
+    }
+    if response.content_length().is_some_and(|n| n > limit as u64)
         || !response
             .headers()
             .get("content-type")
             .and_then(|x| x.to_str().ok())
             .is_some_and(|x| x.split(';').next() == Some("application/json"))
     {
-        return Err(bad);
+        return Err(Error::InvalidResponse);
     }
     let mut body = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| bad)? {
+    while let Some(part) = response.chunk().await.map_err(transport_error)? {
         if body.len() + part.len() > limit {
-            return Err(bad);
+            return Err(Error::InvalidResponse);
         }
         body.extend_from_slice(&part);
     }
-    serde_json::from_slice(&body).map_err(|_| bad)
+    serde_json::from_slice(&body).map_err(|_| Error::InvalidResponse)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retry_after_has_a_floor_and_uses_server_clock() {
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1700000000);
+        let date = httpdate::fmt_http_date(now + Duration::from_secs(75));
+        assert_eq!(backoff(403, None, now), Some(3600));
+        assert_eq!(backoff(429, Some("2"), now), Some(60));
+        assert_eq!(backoff(429, Some("120"), now), Some(120));
+        assert_eq!(backoff(503, Some(&date), now), Some(75));
+        assert_eq!(backoff(503, None, now), None);
+    }
     #[test]
     fn restrict_egress() {
         for ip in [

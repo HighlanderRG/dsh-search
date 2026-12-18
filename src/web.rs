@@ -1,15 +1,17 @@
+use crate::stats::Stats;
 use crate::{
     Source,
     upstream::{self, Error, Failure},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::task::JoinSet;
 use url::Url;
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     Freeserp,
@@ -272,7 +274,7 @@ fn rank(q: &str, sets: Vec<(Kind, Vec<Source>)>) -> Vec<Source> {
 
 pub struct Web {
     engines: Vec<Engine>,
-    next: HashMap<Engine, Instant>,
+    pub stats: Arc<Stats>,
 }
 impl Web {
     pub fn new(engines: Vec<Engine>) -> Result<Self, ()> {
@@ -280,56 +282,72 @@ impl Web {
             return Err(());
         }
         Ok(Self {
+            stats: Arc::new(Stats::new(&engines)),
             engines,
-            next: HashMap::new(),
         })
     }
-    fn suspend(&mut self, engine: Engine, secs: u64) {
-        let now = Instant::now();
-        let until = now
-            .checked_add(Duration::from_secs(secs))
-            .unwrap_or(now + Duration::from_secs(315360000));
-        self.next.insert(engine, until);
-    }
     pub async fn search(&mut self, q: &str) -> Result<Vec<Source>, Failure> {
+        self.search_with(q, upstream::download).await
+    }
+
+    async fn search_with<F>(
+        &mut self,
+        q: &str,
+        download: impl Fn(Url) -> F,
+    ) -> Result<Vec<Source>, Failure>
+    where
+        F: Future<Output = Result<Value, Error>> + Send + 'static,
+    {
         let mut jobs = JoinSet::new();
-        let mut limited = false;
-        for e in self.engines.clone() {
+        let mut pauses = Vec::new();
+        for &e in &self.engines {
             let Some((kind, url)) = e.request(q) else {
                 continue;
             };
-            if self.next.get(&e).is_some_and(|t| *t > Instant::now()) {
-                limited = true;
+            if let Err(until) = self.stats.reserve(e, e.gap()) {
+                pauses.push(until);
                 continue;
             }
-            self.suspend(e, e.gap());
-            jobs.spawn(async move { (e, kind, upstream::download(url).await) });
+            let request = download(url);
+            let stats = self.stats.clone();
+            jobs.spawn(async move {
+                let started = Instant::now();
+                let result = request
+                    .await
+                    .and_then(|data| parse(kind, &data).ok_or(Error::InvalidResponse));
+                let pause = stats.finish(e, started.elapsed(), result.as_ref().err().copied());
+                (kind, result, pause)
+            });
         }
         let mut sets = vec![];
+        let mut failure = None;
         while let Some(done) = jobs.join_next().await {
-            if let Ok((engine, kind, res)) = done {
-                match res {
-                    Ok(data) => {
-                        if let Some(items) = parse(kind, &data) {
-                            sets.push((kind, items))
-                        }
-                    }
-                    Err(Error::Backoff(delay)) => {
-                        self.suspend(engine, delay);
-                        limited = true
-                    }
-                    Err(Error::Unavailable) => {}
+            match done {
+                Ok((kind, Ok(items), _)) => sets.push((kind, items)),
+                Ok((_, Err(Error::Backoff(_)), Some(until))) => pauses.push(until),
+                Ok((_, Err(Error::Timeout), _)) => failure = Some(Failure::Timeout),
+                Ok((_, Err(Error::InvalidResponse), _)) if failure != Some(Failure::Timeout) => {
+                    failure = Some(Failure::InvalidResponse)
+                }
+                _ => {
+                    failure.get_or_insert(Failure::Unavailable);
                 }
             }
         }
-        if sets.is_empty() {
-            return Err(if limited {
-                Failure::Limited
-            } else {
-                Failure::Unavailable
-            });
+        if !sets.is_empty() {
+            return Ok(rank(q, sets));
         }
-        Ok(rank(q, sets))
+        // An optional paused engine must not turn a live engine's timeout into
+        // a long global cooldown. Report 429 only if all routes were limited.
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if let Some(until) = pauses.into_iter().min() {
+            return Err(Failure::Limited(
+                upstream::ceil_seconds(until.saturating_duration_since(Instant::now())).max(1),
+            ));
+        }
+        Err(Failure::Unavailable)
     }
 }
 
@@ -337,6 +355,7 @@ impl Web {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
     #[test]
     fn only_approved_queries() {
         let (_, u) = Engine::Freeserp
@@ -357,10 +376,90 @@ mod tests {
     }
     #[test]
     fn isolated_limits() {
-        let mut web = Web::new(vec![Engine::Github, Engine::Freeserp]).unwrap();
-        web.suspend(Engine::Github, 3600);
-        assert!(!web.next.contains_key(&Engine::Freeserp));
+        let web = Web::new(vec![Engine::Github, Engine::Freeserp]).unwrap();
+        web.stats
+            .finish(Engine::Github, Duration::ZERO, Some(Error::Backoff(3600)));
+        assert!(web.stats.reserve(Engine::Freeserp, 1).is_ok());
         assert!(Web::new(vec![Engine::Freeserp, Engine::Freeserp]).is_err());
+    }
+    #[tokio::test]
+    async fn failures_and_pauses_remain_distinct_and_private() {
+        for (upstream, expected, counter) in [
+            (Err(Error::Timeout), Failure::Timeout, "timeouts"),
+            (Err(Error::Unavailable), Failure::Unavailable, "unavailable"),
+            (
+                Err(Error::InvalidResponse),
+                Failure::InvalidResponse,
+                "invalid_responses",
+            ),
+            (
+                Ok(json!({"ok":false,"message":"private-body"})),
+                Failure::InvalidResponse,
+                "invalid_responses",
+            ),
+            (Err(Error::Backoff(90)), Failure::Limited(90), "limited"),
+        ] {
+            let mut web = Web::new(vec![Engine::Freeserp]).unwrap();
+            let status = web.stats.clone();
+            let reply = web
+                .search_with("private-query", |_| std::future::ready(upstream.clone()))
+                .await;
+            assert_eq!(reply.err(), Some(expected));
+            let data = status.snapshot();
+            let engine = &data["engines"]["freeserp"];
+            assert_eq!(engine["attempts"], 1);
+            assert_eq!(engine[counter], 1);
+            assert!(!data.to_string().contains("private"));
+            if counter == "limited" {
+                assert_eq!(engine["retry_after_s"], 90);
+                let retry = web
+                    .search_with("another", |_| std::future::ready(Err(Error::Unavailable)))
+                    .await;
+                assert_eq!(retry.err(), Some(Failure::Limited(90)));
+                let stats = status.snapshot();
+                assert_eq!(stats["engines"]["freeserp"]["attempts"], 1);
+                assert_eq!(stats["engines"]["freeserp"]["skipped"], 1);
+            }
+        }
+    }
+    #[tokio::test]
+    async fn partial_success_survives_and_earliest_cooldown_wins() {
+        let mut web = Web::new(vec![Engine::Freeserp, Engine::Github]).unwrap();
+        let data = json!({"ok":true,"results":[{"title":"SQL","url":"https://example.org/sql"}]});
+        let items = web
+            .search_with("SQL", |url| {
+                std::future::ready(if url.host_str() == Some("api.github.com") {
+                    Err(Error::Backoff(120))
+                } else {
+                    Ok(data.clone())
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        let stats = web.stats.snapshot();
+        assert_eq!(stats["engines"]["freeserp"]["ok"], 1);
+        assert_eq!(stats["engines"]["github"]["limited"], 1);
+        web.stats
+            .finish(Engine::Freeserp, Duration::ZERO, Some(Error::Backoff(60)));
+        let retry = web
+            .search_with("SQL", |_| std::future::ready(Err(Error::Unavailable)))
+            .await;
+        assert_eq!(retry.err(), Some(Failure::Limited(60)));
+    }
+
+    #[tokio::test]
+    async fn a_paused_optional_engine_does_not_hide_a_timeout() {
+        let mut web = Web::new(vec![Engine::Freeserp, Engine::Github]).unwrap();
+        web.stats
+            .finish(Engine::Github, Duration::ZERO, Some(Error::Backoff(3600)));
+        let reply = web
+            .search_with("SQL", |_| std::future::ready(Err(Error::Timeout)))
+            .await;
+        assert_eq!(reply.err(), Some(Failure::Timeout));
+        let stats = web.stats.snapshot();
+        assert_eq!(stats["engines"]["freeserp"]["timeouts"], 1);
+        assert_eq!(stats["engines"]["github"]["skipped"], 1);
     }
     #[test]
     fn compact_results() {

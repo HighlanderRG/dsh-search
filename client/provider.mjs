@@ -16,8 +16,38 @@ function localToken() {
   return token
 }
 
-function failure(code = 'WEB_SEARCH_UNAVAILABLE') {
-  return Object.assign(new Error('DSH Search unavailable'), { code })
+class SearchError extends Error {
+  constructor(code = 'WEB_SEARCH_UNAVAILABLE', status, reason, retryAfter) {
+    super('DSH Search unavailable' + (reason ? ' (' + (status ? 'HTTP ' + status + ', ' : '') + reason + ')' : ''))
+    this.code = code
+    this.status = status
+    this.reason = reason
+    this.retryAfter = retryAfter
+  }
+}
+
+function failure(code) {
+  return new SearchError(code)
+}
+
+function httpFailure(res) {
+  const status = res.statusCode
+  const reason = res.headers['x-dsh-error']
+  const allowed = {
+    400: ['invalid_query'],
+    429: ['queue_busy', 'upstream_limited'],
+    503: ['upstream_timeout', 'upstream_unavailable', 'upstream_invalid_response', 'request_timeout']
+  }
+  const safe = status === 401 ? 'unauthorized' : allowed[status]?.includes(reason) ? reason : undefined
+  const after = res.headers['retry-after']
+  const delay = status === 429 && /^\d{1,10}$/.test(after ?? '') ? Number(after) : undefined
+  return new SearchError(status === 429 ? 'WEB_SEARCH_LIMITED' : undefined, status, safe, delay)
+}
+
+export function diagnostic(error) {
+  if (!(error instanceof SearchError)) return ''
+  const parts = [error.status && 'HTTP ' + error.status, error.reason, error.retryAfter && 'Retry-After ' + error.retryAfter + ' s']
+  return parts.filter(Boolean).join(', ')
 }
 
 function post(body, token, signal, port, profile) {
@@ -33,7 +63,7 @@ function post(body, token, signal, port, profile) {
       res.on('error', () => reject(failure()))
       if (res.statusCode !== 200 || !res.headers['content-type']?.startsWith('application/json')) {
         res.destroy()
-        return reject(failure(res.statusCode === 429 ? 'WEB_SEARCH_LIMITED' : undefined))
+        return reject(httpFailure(res))
       }
       const chunks = []
       let size = 0
@@ -53,7 +83,13 @@ function post(body, token, signal, port, profile) {
         }
       })
     })
-    req.on('error', () => reject(failure()))
+    req.on('error', error => {
+      const code = error?.code ?? ''
+      const reason = signal?.aborted || code === 'ETIMEDOUT' ? 'client_timeout'
+        : /CERT|TLS|SSL|SELF_SIGNED|UNABLE_TO_VERIFY/.test(code) ? 'tls_error'
+        : ['EAI_AGAIN','ENOTFOUND'].includes(code) ? 'dns_error' : 'network_error'
+      reject(new SearchError(undefined, undefined, reason))
+    })
     req.end(body)
   })
 }
@@ -92,7 +128,8 @@ export function makeProvider({ readToken = localToken, port = 18763, httpsOnly =
           truncated: result.truncated || result.sources.length > limit }
       } catch (error) {
         if (signal?.aborted) throw failure('WEB_CANCELLED')
-        throw failure(error?.code === 'WEB_SEARCH_LIMITED' ? error.code : undefined)
+        if (error instanceof SearchError) throw error
+        throw failure()
       }
     }
   }

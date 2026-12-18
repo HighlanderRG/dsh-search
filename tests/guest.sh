@@ -46,6 +46,7 @@ wait "$pid" || true
 echo "LAB conflict checks OK"
 mgr app.pyz install
 mgr app.pyz status
+mgr app.pyz status | grep -q '^freeserp attempts=0 '
 systemd-analyze verify /etc/systemd/system/dsh-search.service
 ss -H -ltn | grep 18763
 systemctl show dsh-search -p MemoryCurrent -p MemoryPeak -p CPUQuotaPerSecUSec -p TasksCurrent -p DynamicUser -p MainPID
@@ -68,6 +69,7 @@ t=pathlib.Path("/etc/dsh-search/token").read_text().strip()
 c.request("POST","/v1/search",json.dumps({"query":"local: sample"}),headers={"Authorization":"Bearer "+t,"Content-Type":"application/json"})
 r=c.getresponse()
 assert r.status==400
+assert r.getheader("X-DSH-Error")=="invalid_query"
 PY
 echo "LAB isolated API OK"
 sed -i 's/"max_results": 6/"max_results": 4/' /etc/dsh-search/config.json

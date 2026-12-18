@@ -13,5 +13,5 @@ DSH Search для Windows
 Попросите администратора отозвать токен командой revoke с именем устройства.
 
 Подключение в DSH выполняется отдельно. Пример и управление сервером
-https://github.com/HighlanderRG/dsh-search/blob/v0.3.0/README.md
-https://github.com/HighlanderRG/dsh-search/blob/v0.3.0/docs/DSH.md
+https://github.com/HighlanderRG/dsh-search/blob/v0.3.1/README.md
+https://github.com/HighlanderRG/dsh-search/blob/v0.3.1/docs/DSH.md

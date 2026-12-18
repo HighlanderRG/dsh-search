@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises'
-import { makeProvider } from './provider.mjs'
+import { diagnostic, makeProvider } from './provider.mjs'
 import { localProfile, verifyProfile } from './https.mjs'
 
 const plain = text => text.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ')
@@ -28,8 +28,9 @@ async function run(){
           if(s.snippet) console.log(plain(s.snippet))
         }
       }catch(error){
-        console.error(error.code==='WEB_SEARCH_LIMITED'?'Достигнут лимит. Повторите позже.':
-          'Поиск недоступен или запрос отклонён. Проверьте подключение и текст запроса.')
+        const detail = diagnostic(error)
+        console.error(error.code==='WEB_SEARCH_LIMITED' ? 'Поиск занят. Повторите позже.' :
+          'Не удалось выполнить поиск.', detail || 'Проверьте подключение и текст запроса.')
       }
     }
   }finally{ terminal.close() }

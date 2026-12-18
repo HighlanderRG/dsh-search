@@ -69,6 +69,37 @@ test('abort and unavailable credentials are terminal',async()=>{
   await assert.rejects(p.search({query:'sample'},AbortSignal.abort()),{code:'WEB_CANCELLED'})
 })
 
+test('preserves trusted server reasons, limits and HTTP status without echoing response text', async t=>{
+  for (const [status,header,reason,retry] of [
+    [503,'upstream_timeout','upstream_timeout'],
+    [503,'upstream_unavailable','upstream_unavailable'],
+    [503,'upstream_invalid_response','upstream_invalid_response'],
+    [503,'request_timeout','request_timeout'],
+    [429,'queue_busy','queue_busy',1],
+    [429,'upstream_limited','upstream_limited',61],
+    [400,'invalid_query','invalid_query'],
+    [401,'private-information','unauthorized'],
+    [503,'private-information',undefined],
+    [503,'queue_busy',undefined],
+    [503,undefined,undefined]
+  ]) {
+    const p=await fixture(t,res=>{
+      if(header) res.setHeader('X-DSH-Error',header)
+      if(retry) res.setHeader('Retry-After',retry)
+      res.writeHead(status)
+      res.end('private-information')
+    })
+    await assert.rejects(p.search({query:'private-query'}),e=>{
+      assert.equal(e.code,status===429?'WEB_SEARCH_LIMITED':'WEB_SEARCH_UNAVAILABLE')
+      assert.equal(e.status,status)
+      assert.equal(e.reason,reason)
+      assert.equal(e.retryAfter,retry)
+      assert.doesNotMatch(e.message+JSON.stringify(e),/private-/)
+      return true
+    })
+  }
+})
+
 // Run the installed dsh-web registry and selection implementation in memory.
 // Only Cordis lifecycle, decorators and the type/schema dependencies are stubs.
 function readRegistry(file){

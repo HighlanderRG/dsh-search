@@ -16,7 +16,10 @@ image=LAB/"ubuntu.img"
 assert hashlib.file_digest(image.open("rb"),"sha256").hexdigest()=="998917f30f02a11770923b651ee0b8526b54096b375981b4b3d1fbf232e59b60"
 install=Path(sys.argv[1]).read_bytes()
 online="--online" in sys.argv
-upgrade="--upgrade" in sys.argv
+upgrade_https="--upgrade-https" in sys.argv
+upgrade="--upgrade" in sys.argv or upgrade_https
+if upgrade_https:
+    assert online == ("--published" in sys.argv)
 reboot_only="--reboot" in sys.argv
 
 
@@ -79,18 +82,29 @@ printf '#!/bin/sh\n/usr/bin/systemctl start --no-block dsh-test\n' >/var/lib/clo
 chmod +x /var/lib/cloud/scripts/per-boot/qa
 systemctl start --no-block dsh-test
 """)
-guest=Path("tests/upgrade-guest.sh" if upgrade else "tests/online-guest.sh" if online else "tests/guest.sh").read_bytes().replace(b"\r\n",b"\n")
+guest=Path("tests/upgrade-https-guest.sh" if upgrade_https else "tests/upgrade-guest.sh" if upgrade else "tests/online-guest.sh" if online else "tests/guest.sh").read_bytes().replace(b"\r\n",b"\n")
 if "--published" in sys.argv:
     assert online
-    if upgrade:
-        guest=guest.replace(b"python3 -I app.pyz https lab.example.org",b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.3.0/install.sh | bash -s -- https lab.example.org")
+    bootstrap=b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.3.1/install.sh | bash"
+    if upgrade_https:
+        guest=guest.replace(b"published=0",b"published=1")
+        guest=guest.replace(b"python3 -I app.pyz update",bootstrap+b" -s -- update")
+        guest=guest.replace(b"python3 -I app.pyz status |",bootstrap+b" -s -- status |")
+    elif upgrade:
+        guest=guest.replace(b"python3 -I app.pyz https lab.example.org",bootstrap+b" -s -- https lab.example.org")
     else:
-        guest=guest.replace(b"python3 -I app.pyz install", b"curl -fsSL https://raw.githubusercontent.com/HighlanderRG/dsh-search/v0.3.0/install.sh | bash")
+        guest=guest.replace(b"python3 -I app.pyz install",bootstrap)
+    assert bootstrap in guest
 add("GUEST.SH","guest.sh",guest)
 add("APP.PYZ","app.pyz",install)
 if upgrade:
-    old=Path("dist/dsh-search-0.2.0-ubuntu24.04-amd64.pyz").read_bytes()
-    assert hashlib.sha256(old).hexdigest()=="79e41b4f669824c9d771b7e4283dd3d90a7a6e53aedb965612e169a6b28cb052"
+    version, digest = (
+        ("0.3.0", "30de7d394fb32da49bb5e0c76fcb587ba53b1f8195e684ae2100c752e95f2acd")
+        if upgrade_https else
+        ("0.2.0", "79e41b4f669824c9d771b7e4283dd3d90a7a6e53aedb965612e169a6b28cb052")
+    )
+    old=Path(f"dist/dsh-search-{version}-ubuntu24.04-amd64.pyz").read_bytes()
+    assert hashlib.sha256(old).hexdigest()==digest
     add("NEXT.PYZ","next.pyz",old)
 else:
     add("NEXT.PYZ","next.pyz",b"" if online or reboot_only else variant(False))

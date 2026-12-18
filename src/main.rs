@@ -1,3 +1,4 @@
+mod stats;
 mod upstream;
 mod web;
 
@@ -65,6 +66,7 @@ struct Service {
     mode: Mode,
     max_results: usize,
     web: Arc<Mutex<web::Web>>,
+    stats: Arc<stats::Stats>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -251,7 +253,10 @@ impl Service {
         let q = route(&request.query, self.mode)?;
         let mut web = timeout(Duration::from_secs(5), self.web.lock())
             .await
-            .map_err(|_| Failure::Busy)?;
+            .map_err(|_| {
+                self.stats.queue_busy();
+                Failure::Busy
+            })?;
         let items = web.search(&q).await?;
         Ok(output(items, limit))
     }
@@ -277,6 +282,43 @@ async fn health(State(state): State<Arc<Service>>, h: HeaderMap) -> Response {
     Json(serde_json::json!({"service":"dsh-search","version":env!("CARGO_PKG_VERSION"),"mode":state.mode,
         "storage":false})).into_response()
 }
+async fn status(State(state): State<Arc<Service>>, h: HeaderMap) -> Response {
+    if !auth(&h, &state) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.stats.snapshot()),
+    )
+        .into_response()
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        use StatusCode as Http;
+        let (status, reason, retry) = match self {
+            Self::Invalid => (Http::BAD_REQUEST, "invalid_query", None),
+            Self::Busy => (Http::TOO_MANY_REQUESTS, "queue_busy", Some(1)),
+            Self::Limited(s) => (Http::TOO_MANY_REQUESTS, "upstream_limited", Some(s)),
+            Self::Timeout => (Http::SERVICE_UNAVAILABLE, "upstream_timeout", None),
+            Self::Deadline => (Http::SERVICE_UNAVAILABLE, "request_timeout", None),
+            Self::InvalidResponse => (Http::SERVICE_UNAVAILABLE, "upstream_invalid_response", None),
+            Self::Unavailable => (Http::SERVICE_UNAVAILABLE, "upstream_unavailable", None),
+        };
+        let mut reply = (
+            status,
+            [("x-dsh-error", reason), ("cache-control", "no-store")],
+        )
+            .into_response();
+        if let Some(delay) = retry {
+            reply
+                .headers_mut()
+                .insert(header::RETRY_AFTER, delay.into());
+        }
+        reply
+    }
+}
+
 async fn search(
     State(state): State<Arc<Service>>,
     h: HeaderMap,
@@ -286,14 +328,16 @@ async fn search(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(Json(req)) = payload else {
-        return StatusCode::BAD_REQUEST.into_response();
+        return Failure::Invalid.into_response();
     };
     let res = timeout(Duration::from_secs(12), state.answer(req)).await;
     match res {
         Ok(Ok(reply)) => ([(header::CACHE_CONTROL, "no-store")], Json(reply)).into_response(),
-        Ok(Err(Failure::Invalid)) => StatusCode::BAD_REQUEST.into_response(),
-        Ok(Err(Failure::Limited | Failure::Busy)) => StatusCode::TOO_MANY_REQUESTS.into_response(),
-        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => {
+            state.stats.request_timeout();
+            Failure::Deadline.into_response()
+        }
     }
 }
 
@@ -310,7 +354,9 @@ async fn run() -> Result<(), ()> {
     if !(1..=MAX_RESULTS).contains(&cfg.max_results) {
         return Err(());
     }
-    let web = Arc::new(Mutex::new(web::Web::new(cfg.web_engines)?));
+    let web = web::Web::new(cfg.web_engines)?;
+    let stats = web.stats.clone();
+    let web = Arc::new(Mutex::new(web));
     let app = |host: String, tokens: Vec<&str>| {
         let state = Arc::new(Service {
             host,
@@ -321,9 +367,11 @@ async fn run() -> Result<(), ()> {
             mode: cfg.mode,
             max_results: cfg.max_results,
             web: web.clone(),
+            stats: stats.clone(),
         });
         Router::new()
             .route("/health", get(health))
+            .route("/v1/status", get(status))
             .route("/v1/search", post(search))
             .layer(DefaultBodyLimit::max(2048))
             .with_state(state)
@@ -408,6 +456,76 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn health_and_diagnostics_do_not_wait_for_a_busy_queue() {
+        let web = web::Web::new(vec![web::Engine::Freeserp]).unwrap();
+        let service = Arc::new(Service {
+            host: ADDRESS.to_owned(),
+            secrets: vec![b"Bearer test".to_vec()],
+            mode: Mode::Auto,
+            max_results: 4,
+            stats: web.stats.clone(),
+            web: Arc::new(Mutex::new(web)),
+        });
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, ADDRESS.parse().unwrap());
+        h.insert(header::AUTHORIZATION, "Bearer test".parse().unwrap());
+        let _busy = service.web.lock().await;
+        let query = Query {
+            query: "example".to_owned(),
+            max_results: None,
+        };
+        let result = search(State(service.clone()), h.clone(), Ok(Json(query))).await;
+        assert_eq!(result.status(), 429);
+        assert_eq!(result.headers()["x-dsh-error"], "queue_busy");
+        let alive = timeout(
+            Duration::from_secs(1),
+            health(State(service.clone()), h.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alive.status(), 200);
+        let diagnostics = timeout(Duration::from_secs(1), status(State(service.clone()), h))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(diagnostics.into_body(), 4096)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["queue_busy"], 1);
+        assert_eq!(value["engines"]["freeserp"]["attempts"], 0);
+    }
+
+    #[test]
+    fn failures_are_distinguishable_without_reading_untrusted_bodies() {
+        for (error, status, code, retry) in [
+            (Failure::Invalid, 400, "invalid_query", None),
+            (Failure::Busy, 429, "queue_busy", Some("1")),
+            (Failure::Limited(61), 429, "upstream_limited", Some("61")),
+            (Failure::Timeout, 503, "upstream_timeout", None),
+            (Failure::Unavailable, 503, "upstream_unavailable", None),
+            (
+                Failure::InvalidResponse,
+                503,
+                "upstream_invalid_response",
+                None,
+            ),
+            (Failure::Deadline, 503, "request_timeout", None),
+        ] {
+            let reply = error.into_response();
+            assert_eq!(reply.status(), status);
+            assert_eq!(reply.headers()["x-dsh-error"], code);
+            assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(
+                reply
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .map(|h| h.to_str().unwrap()),
+                retry
+            );
+        }
+    }
+
     #[test]
     fn engines_are_opt_in_and_restricted() {
         let cfg: Config =

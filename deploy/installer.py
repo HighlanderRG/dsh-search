@@ -275,6 +275,39 @@ def healthy(key,wait=1):
     return False
 
 
+def print_stats(stats):
+    # Never print arbitrary JSON or HTTP error bodies from the local service.
+    def line(name, row, fields):
+        if isinstance(row, dict):
+            values = [f"{k}={row[k]}" for k in fields if type(row.get(k)) is int and row[k] >= 0]
+            if values:
+                print(name, *values)
+    if not isinstance(stats, dict) or not isinstance(stats.get("engines"), dict):
+        return
+    line("search", stats, ("queue_busy", "request_timeouts"))
+    for engine in ("freeserp", "github", "crates", "searchgo", "wiby", "mwmbl-v2"):
+        line(engine, stats["engines"].get(engine),
+             ("attempts", "ok", "timeouts", "unavailable", "invalid_responses", "limited",
+              "skipped", "last_ms", "max_ms", "total_ms", "retry_after_s"))
+
+
+def show_search_status(key):
+    if not our_listener(key):
+        return
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=2)
+    try:
+        conn.request("GET", "/v1/status", headers={"Authorization":"Bearer "+(ETC/"token").read_text().strip()})
+        res = conn.getresponse()
+        if res.status == 200:
+            print_stats(json.loads(res.read(8192)))
+        elif res.status != 404:  # Older releases support only /health.
+            print("Search counters unavailable")
+    except (OSError, ValueError, http.client.HTTPException):
+        print("Search counters unavailable")
+    finally:
+        conn.close()
+
+
 def bundle():
     with zipfile.ZipFile(sys.argv[0]) as z:
         info=json.loads(z.read("release.json"))
@@ -492,6 +525,7 @@ def main():
     elif action=="status":
         require(data and healthy(data["current"],5),"not healthy")
         print(data["current"],"healthy",ctl("is-enabled",NAME),"memory (bytes)",prop("MemoryCurrent"))
+        show_search_status(data["current"])
     else:
         install(action,data,args.hostname)
         if action in ("https","rotate","add"):
